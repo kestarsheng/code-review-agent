@@ -15,6 +15,7 @@ Provides:
 - MCP  /mcp                  remote streamable-HTTP MCP endpoint (same server)
 """
 import logging
+import secrets
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -69,11 +70,42 @@ app = FastAPI(
     lifespan=mcp_app.lifespan if mcp_app is not None else None,
 )
 
+
+def _is_protected(path: str) -> bool:
+    return path.startswith("/v1") or path.startswith("/mcp")
+
+
+@app.middleware("http")
+async def api_key_middleware(request: Request, call_next):
+    """Require an API key on /v1 and /mcp when API_KEY is configured."""
+    if (
+        settings.api_key
+        and _is_protected(request.url.path)
+        and request.method != "OPTIONS"
+    ):
+        provided = request.headers.get("x-api-key", "")
+        if not provided:
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:]
+        if not secrets.compare_digest(provided, settings.api_key):
+            return JSONResponse(
+                status_code=401,
+                content={"ok": False, "error": "unauthorized"},
+            )
+    return await call_next(request)
+
+
+# Added last so CORS stays outermost and wraps auth failures/preflights.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=[
+        origin.strip()
+        for origin in settings.allowed_origins.split(",")
+        if origin.strip()
+    ],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
 
 
@@ -118,7 +150,7 @@ def api_index() -> dict:
 
 
 @app.post("/v1/review", response_model=ReviewResponse, tags=["review"])
-async def review(req: ReviewRequest) -> ReviewResponse:
+def review(req: ReviewRequest) -> ReviewResponse:
     if len(req.code) > settings.max_code_chars:
         raise HTTPException(
             status_code=413,
@@ -132,7 +164,7 @@ async def review(req: ReviewRequest) -> ReviewResponse:
 
 
 @app.post("/v1/review_diff", response_model=DiffReviewResponse, tags=["review"])
-async def review_diff_endpoint(req: DiffReviewRequest) -> DiffReviewResponse:
+def review_diff_endpoint(req: DiffReviewRequest) -> DiffReviewResponse:
     if len(req.diff) > settings.max_code_chars:
         raise HTTPException(
             status_code=413,
@@ -155,7 +187,7 @@ async def review_diff_endpoint(req: DiffReviewRequest) -> DiffReviewResponse:
 
 
 @app.post("/v1/review_pr", response_model=DiffReviewResponse, tags=["review"])
-async def review_pr_endpoint(req: PullRequestReviewRequest) -> DiffReviewResponse:
+def review_pr_endpoint(req: PullRequestReviewRequest) -> DiffReviewResponse:
     """Fetch a GitHub PR/commit diff by URL and run dual-engine review."""
     try:
         diff_text, source = fetch_diff(req.url)
@@ -184,7 +216,7 @@ async def review_pr_endpoint(req: PullRequestReviewRequest) -> DiffReviewRespons
 
 
 @app.post("/v1/review_files", response_model=FilesReviewResponse, tags=["review"])
-async def review_files_endpoint(req: FilesReviewRequest) -> FilesReviewResponse:
+def review_files_endpoint(req: FilesReviewRequest) -> FilesReviewResponse:
     total_chars = sum(len(f.content) for f in req.files)
     if total_chars > settings.max_code_chars:
         raise HTTPException(
@@ -209,7 +241,7 @@ async def review_files_endpoint(req: FilesReviewRequest) -> FilesReviewResponse:
 
 
 @app.post("/v1/metrics", tags=["review"])
-async def metrics_endpoint(req: ReviewRequest) -> dict:
+def metrics_endpoint(req: ReviewRequest) -> dict:
     """Compute deterministic quality metrics instantly, no LLM call.
 
     Returns lines / function length / cyclomatic complexity / comment ratio.
@@ -227,7 +259,7 @@ async def metrics_endpoint(req: ReviewRequest) -> dict:
 
 
 @app.post("/v1/sarif", tags=["review"])
-async def sarif_endpoint(req: ReviewRequest) -> dict:
+def sarif_endpoint(req: ReviewRequest) -> dict:
     """Export deterministic findings as SARIF 2.1.0 — no LLM, CI-ready.
 
     The output is consumable by VS Code (Sarif Viewer), GitHub Code Scanning
@@ -271,7 +303,7 @@ def get_rule(rule_id: str) -> dict:
 
 
 @app.post("/v1/suggest_fix", tags=["review"])
-async def suggest_fix(req: ReviewRequest) -> dict:
+def suggest_fix(req: ReviewRequest) -> dict:
     """Generate a full corrected version of code with known issues."""
     if len(req.code) > settings.max_code_chars:
         raise HTTPException(

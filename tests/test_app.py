@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Unit tests for the dual-engine code review service."""
 import json
+import urllib.request
 
 import pytest
 from fastapi.testclient import TestClient
@@ -175,7 +176,7 @@ def _mock_llm_data(monkeypatch, llm_payload: dict, issues=None):
     """Patch reviewer._call_llm to return a canned payload."""
     from app import reviewer as reviewer_module
 
-    def fake_call(system_prompt: str, user_prompt: str) -> dict:
+    def fake_call(system_prompt: str, user_prompt: str, **kwargs) -> dict:
         data = dict(llm_payload)
         if issues is not None:
             data.setdefault("issues", issues)
@@ -947,3 +948,142 @@ def test_review_pr_endpoint_mocked(monkeypatch):
         json={"url": "https://github.com/test/repo/pull/1"},
     )
     assert resp.status_code == 502  # LLM not configured -> ReviewError
+
+# 鈹€鈹€ Security hardening 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+def test_api_key_required_when_configured(monkeypatch):
+    from app import main as main_module
+    monkeypatch.setattr(main_module.settings, "api_key", "s3cret")
+    c = TestClient(app)
+    assert c.get("/v1/rules").status_code == 401
+    assert c.get("/v1/rules", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert c.get("/v1/rules", headers={"X-API-Key": "s3cret"}).status_code == 200
+    assert c.get(
+        "/v1/rules", headers={"Authorization": "Bearer s3cret"}
+    ).status_code == 200
+    assert c.get("/health").status_code == 200
+def test_mcp_requires_api_key(monkeypatch):
+    from app import main as main_module
+    monkeypatch.setattr(main_module.settings, "api_key", "s3cret")
+    payload = {"jsonrpc": "2.0", "method": "initialize", "id": 1}
+    with TestClient(app) as c:
+        assert c.post("/mcp", json=payload).status_code == 401
+        assert (
+            c.post("/mcp", json=payload, headers={"X-API-Key": "s3cret"}).status_code
+            != 401
+        )
+def test_mcp_review_code_rejects_oversized_input():
+    from app.mcp_server import review_code_tool
+    oversized = "x = 1\n" * (get_settings().max_code_chars // 5 + 10)
+    out = json.loads(review_code_tool(oversized))
+    assert out["ok"] is False
+    assert "60000" in out["error"]
+def test_mcp_review_files_validates_payload():
+    from app.mcp_server import review_files_tool
+    bad_payloads = [
+        [],
+        ["not-a-dict"],
+        [{"filename": "", "content": "x = 1"}],
+        [{"filename": "a.py", "content": ""}],
+    ]
+    for payload in bad_payloads:
+        out = json.loads(review_files_tool(payload))
+        assert out["ok"] is False, payload
+    too_many = [
+        {"filename": f"{i}.py", "content": "x = 1"}
+        for i in range(get_settings().max_files + 1)
+    ]
+    assert json.loads(review_files_tool(too_many))["ok"] is False
+def test_explain_issue_tool_does_not_recurse():
+    from app.mcp_server import explain_issue_tool
+    out = json.loads(explain_issue_tool("PY-S001"))
+    assert isinstance(out, dict) and out
+def test_llm_output_is_normalized(monkeypatch):
+    from app import reviewer as reviewer_module
+    monkeypatch.setattr(
+        reviewer_module,
+        "_call_llm",
+        lambda *a, **k: {
+            "summary": "ok",
+            "dimension_scores": "not-a-dict",
+            "strengths": "not-a-list",
+            "improvements": None,
+            "issues": [
+                {
+                    "severity": "CRITICAL",
+                    "category": "Weird",
+                    "line": "abc",
+                    "title": "t",
+                    "description": "d",
+                    "suggestion": "s",
+                }
+            ],
+        },
+    )
+    c = TestClient(app)
+    resp = c.post("/v1/review", json={"code": "x = 1"})
+    assert resp.status_code == 200
+    report = resp.json()["report"]
+    assert report["strengths"] == []
+    assert report["improvements"] == []
+    issue = report["issues"][0]
+    assert issue["severity"] == "critical"
+    assert issue["category"] == "best_practice"
+    assert issue["line"] is None
+def test_ast_source_survives_merge():
+    from app.rules_engine import Finding
+    finding = Finding(
+        rule_id="PY-AST-I001",
+        severity="minor",
+        category="correctness",
+        line=3,
+        title="t",
+        description="d",
+        suggestion="s",
+        confidence=0.9,
+        source="ast",
+    )
+    merged = merge_findings([finding], [], "x = 1")
+    assert merged[0]["source"] == "ast"
+def test_suggest_fix_requests_fixed_code_schema(monkeypatch):
+    from app import reviewer as reviewer_module
+    seen = {}
+    def fake_call(system_prompt, user_prompt, required=("issues",), **kwargs):
+        seen["required"] = required
+        return {"fixed_code": "x = 1", "explanation": "ok", "changes": []}
+    monkeypatch.setattr(reviewer_module, "_call_llm", fake_call)
+    result = reviewer_module.suggest_fix_for_code("y = 2")
+    assert seen["required"] == ("fixed_code",)
+    assert result["fixed_code"] == "x = 1"
+def test_github_url_requires_https_on_github_hosts():
+    from app.github_fetch import FetchError, normalize_to_diff_url
+    url, _ = normalize_to_diff_url("http://github.com/o/r/pull/1")
+    assert url == "https://github.com/o/r/pull/1.diff"
+    with pytest.raises(FetchError):
+        normalize_to_diff_url("https://gitlab.com/o/r/pull/1")
+    with pytest.raises(FetchError):
+        normalize_to_diff_url("https://github.com.evil.example/o/r/pull/1")
+def test_redirect_handler_blocks_offsite_hosts():
+    from app.github_fetch import FetchError, _SafeRedirectHandler
+    handler = _SafeRedirectHandler()
+    req = urllib.request.Request("https://github.com/o/r/pull/1.diff")
+    with pytest.raises(FetchError):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://evil.example/x")
+    with pytest.raises(FetchError):
+        handler.redirect_request(
+            req, None, 302, "Found", {}, "http://github.com/o/r/pull/1.diff"
+        )
+def test_redirect_strips_token_when_host_changes():
+    from app.github_fetch import _SafeRedirectHandler
+    handler = _SafeRedirectHandler()
+    req = urllib.request.Request("https://github.com/o/r/pull/1.diff")
+    req.add_header("Authorization", "token abc")
+    new_req = handler.redirect_request(
+        req,
+        None,
+        302,
+        "Found",
+        {},
+        "https://patch-diff.githubusercontent.com/raw/o/r/pull/1.diff",
+    )
+    assert new_req is not None
+    assert "Authorization" not in new_req.headers

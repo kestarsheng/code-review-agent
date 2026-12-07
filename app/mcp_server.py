@@ -5,11 +5,13 @@ Tools:
 - review_code:    dual-engine review of a source code snippet   [LLM]
 - review_diff:    dual-engine review of a unified diff / PR     [LLM]
 - review_files:   dual-engine review of multiple files          [LLM]
+- review_pr:      fetch a GitHub PR/commit diff and review it   [LLM]
+- suggest_fix:    generate corrected code for known issues      [LLM]
 - detect_security: fast rule-only security scan (instant, free)
 - analyze_metrics: deterministic quality metrics (instant, free)
+- export_sarif:   deterministic findings as SARIF 2.1.0 (free)
 - list_rules:     list all built-in rule engine rules (instant)
 - explain_issue:  explain a rule in detail (instant, free)
-- suggest_fix:    generate corrected code for known issues      [LLM]
 
 Usage guidance for agents:
 1. Start cheap: use detect_security / analyze_metrics / list_rules /
@@ -27,14 +29,14 @@ import json
 
 from fastmcp import FastMCP
 
-from .config import PROJECT_SLUG
+from .config import PROJECT_SLUG, get_settings
 from .github_fetch import FetchError, fetch_diff
 from .metrics import compute_metrics
 from .sarif import sarif_from_code
 from .reviewer import (
     ReviewError,
     _build_brief_report,
-    explain_issue,
+    explain_issue as _explain_issue,
     review_code,
     review_diff,
     review_files,
@@ -57,6 +59,43 @@ mcp = FastMCP(
 )
 
 
+def _error(message: str) -> str:
+    return json.dumps({"ok": False, "error": message}, ensure_ascii=False)
+
+
+def _check_text(text: object, field: str = "code") -> str | None:
+    """Return an error string when text is missing or over the size cap."""
+    settings = get_settings()
+    if not isinstance(text, str) or not text.strip():
+        return f"{field} 不能为空"
+    if len(text) > settings.max_code_chars:
+        return f"{field} 过长（限制 {settings.max_code_chars} 字符）"
+    return None
+
+
+def _validate_files(files: object) -> str | None:
+    """Validate the review_files payload before any LLM work happens."""
+    settings = get_settings()
+    if not isinstance(files, list) or not files:
+        return "files 不能为空"
+    if len(files) > settings.max_files:
+        return f"文件数过多（限制 {settings.max_files} 个）"
+    total = 0
+    for item in files:
+        if not isinstance(item, dict):
+            return "files 每项必须是包含 filename/content 的对象"
+        filename = item.get("filename")
+        content = item.get("content")
+        if not isinstance(filename, str) or not filename.strip():
+            return "files 每项必须包含非空 filename"
+        if not isinstance(content, str) or not content.strip():
+            return f"{filename} 的 content 不能为空"
+        total += len(content)
+    if total > settings.max_code_chars:
+        return f"文件内容总长过长（限制 {settings.max_code_chars} 字符）"
+    return None
+
+
 def _wrap_review(report: dict, detail: str, extra: dict | None = None) -> str:
     """Serialize a review report, applying brief/full detail control."""
     out = {"ok": True}
@@ -73,7 +112,7 @@ def _wrap_review(report: dict, detail: str, extra: dict | None = None) -> str:
     return json.dumps(out, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(name="review_code")
 def review_code_tool(
     code: str,
     language: str = "",
@@ -96,14 +135,17 @@ def review_code_tool(
         JSON string with summary, score, grade, dimension scores, issues
         (source-attributed) and engine stats.
     """
+    err = _check_text(code)
+    if err:
+        return _error(err)
     try:
         report = review_code(code=code, language=language, context=context)
     except ReviewError as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return _error(str(exc))
     return _wrap_review(report, detail)
 
 
-@mcp.tool()
+@mcp.tool(name="review_diff")
 def review_diff_tool(
     diff: str,
     language: str = "",
@@ -125,15 +167,18 @@ def review_diff_tool(
         JSON string with diff metadata (files_changed, added/deleted lines)
         and a structured review report.
     """
+    err = _check_text(diff, "diff")
+    if err:
+        return _error(err)
     try:
         result = review_diff(diff=diff, language=language, context=context)
     except ReviewError as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return _error(str(exc))
     diff_meta = result.pop("diff_meta", {})
     return _wrap_review(result, detail, extra={"diff_meta": diff_meta})
 
 
-@mcp.tool()
+@mcp.tool(name="review_pr")
 def review_pull_request(
     url: str,
     language: str = "",
@@ -158,20 +203,23 @@ def review_pull_request(
     try:
         diff_text, source = fetch_diff(url)
     except FetchError as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return _error(str(exc))
+    err = _check_text(diff_text, "diff")
+    if err:
+        return _error(err)
     try:
         result = review_diff(
             diff=diff_text, language=language, context=context or source
         )
     except ReviewError as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return _error(str(exc))
     diff_meta = result.pop("diff_meta", {})
     return _wrap_review(
         result, detail, extra={"diff_meta": diff_meta, "source": source}
     )
 
 
-@mcp.tool()
+@mcp.tool(name="review_files")
 def review_files_tool(
     files: list[dict],
     context: str = "",
@@ -192,10 +240,21 @@ def review_files_tool(
     Returns:
         JSON string with per-file reports and an overall cross-file report.
     """
+    err = _validate_files(files)
+    if err:
+        return _error(err)
+    normalized = [
+        {
+            "filename": f["filename"],
+            "content": f["content"],
+            "language": str(f.get("language") or ""),
+        }
+        for f in files
+    ]
     try:
-        result = review_files(files=files, context=context)
+        result = review_files(files=normalized, context=context)
     except ReviewError as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return _error(str(exc))
     if detail == "full":
         out = result
     else:
@@ -208,8 +267,8 @@ def review_files_tool(
     return json.dumps({"ok": True, "result": out}, ensure_ascii=False)
 
 
-@mcp.tool()
-def explain_issue(rule_id: str) -> str:
+@mcp.tool(name="explain_issue")
+def explain_issue_tool(rule_id: str) -> str:
     """Explain a rule-engine rule in detail (no LLM call, instant, free).
 
     Use this to understand why a rule fired or to explain a finding to the
@@ -218,11 +277,10 @@ def explain_issue(rule_id: str) -> str:
     Returns:
         JSON string with rule definition, severity, category and guidance.
     """
-    result = explain_issue(rule_id)
-    return json.dumps(result, ensure_ascii=False)
+    return json.dumps(_explain_issue(rule_id), ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(name="suggest_fix")
 def suggest_fix(
     code: str,
     language: str = "",
@@ -242,14 +300,17 @@ def suggest_fix(
     Returns:
         JSON string with fixed_code, explanation, and list of changes.
     """
+    err = _check_text(code)
+    if err:
+        return _error(err)
     try:
         result = suggest_fix_for_code(code=code, language=language, context=context)
     except ReviewError as exc:
-        return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        return _error(str(exc))
     return json.dumps({"ok": True, "result": result}, ensure_ascii=False)
 
 
-@mcp.tool()
+@mcp.tool(name="detect_security")
 def detect_security(code: str, language: str = "") -> str:
     """Fast rule-only security scan — no LLM call, returns instantly.
 
@@ -263,6 +324,9 @@ def detect_security(code: str, language: str = "") -> str:
     Returns:
         JSON string with detected security issues and their rule IDs.
     """
+    err = _check_text(code)
+    if err:
+        return _error(err)
     findings = run_rules(code, language)
     security_findings = [
         f for f in findings if f.category in ("security", "ai_pattern")
@@ -289,7 +353,7 @@ def detect_security(code: str, language: str = "") -> str:
     )
 
 
-@mcp.tool()
+@mcp.tool(name="analyze_metrics")
 def analyze_metrics(code: str, language: str = "") -> str:
     """Compute deterministic code quality metrics — instant and free, no LLM.
 
@@ -303,13 +367,16 @@ def analyze_metrics(code: str, language: str = "") -> str:
     Returns:
         JSON string with the metrics object.
     """
+    err = _check_text(code)
+    if err:
+        return _error(err)
     return json.dumps(
         {"ok": True, "metrics": compute_metrics(code, language)},
         ensure_ascii=False,
     )
 
 
-@mcp.tool()
+@mcp.tool(name="export_sarif")
 def export_sarif(code: str, language: str = "", uri: str = "snippet.py") -> str:
     """Export deterministic findings as SARIF 2.1.0 — instant, free, CI-ready.
 
@@ -324,13 +391,16 @@ def export_sarif(code: str, language: str = "", uri: str = "snippet.py") -> str:
     Returns:
         JSON string of the SARIF 2.1.0 document.
     """
+    err = _check_text(code)
+    if err:
+        return _error(err)
     return json.dumps(
-        sarif_from_code(code, language, uri=uri),
+        sarif_from_code(code, language, uri=str(uri)[:500] or "snippet.py"),
         ensure_ascii=False,
     )
 
 
-@mcp.tool()
+@mcp.tool(name="list_rules")
 def list_rules() -> str:
     """List all built-in rule engine rules with their metadata (instant, free).
 

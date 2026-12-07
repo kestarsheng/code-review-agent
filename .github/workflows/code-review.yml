@@ -1,13 +1,10 @@
 name: Code Review Agent
-
 on:
   pull_request:
     branches: [main, master]
-
 permissions:
   contents: read
   security-events: write
-
 jobs:
   review:
     runs-on: ubuntu-latest
@@ -15,61 +12,86 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
       - name: Get PR diff
+        id: diff
+        env:
+          # Never interpolate event data straight into `run:` (script injection).
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          git diff origin/${{ github.base_ref }}...origin/${{ github.head_ref }} > pr.diff
-          echo "DIFF_LINES=$(wc -l < pr.diff)" >> $GITHUB_ENV
-
-      - name: Skip if empty
-        if: env.DIFF_LINES == '0'
-        run: echo "No changes to review"; exit 0
-
+          set -euo pipefail
+          git fetch --no-tags origin "$BASE_REF" || true
+          git diff "origin/$BASE_REF...HEAD" > pr.diff
+          echo "lines=$(wc -l < pr.diff | tr -d ' ')" >> "$GITHUB_OUTPUT"
       - name: Review with Code Review Agent
+        if: steps.diff.outputs.lines != '0'
+        env:
+          API_KEY: ${{ secrets.CODE_REVIEW_API_KEY }}
         run: |
-          RESPONSE=$(curl -s -X POST \
-            https://code-review-agent-ashy-six.vercel.app/v1/review_diff \
-            -H "Content-Type: application/json" \
-            -d "$(jq -Rs '{diff: .}' < pr.diff)")
-
+          set -euo pipefail
+          jq -Rs '{diff: .}' < pr.diff > payload.json
+          curl_args=(-sS -X POST
+            "https://code-review-agent-ashy-six.vercel.app/v1/review_diff"
+            -H "Content-Type: application/json"
+            --data-binary @payload.json)
+          if [ -n "${API_KEY:-}" ]; then
+            curl_args+=(-H "X-API-Key: $API_KEY")
+          fi
+          RESPONSE=$(curl "${curl_args[@]}")
           echo "$RESPONSE" > review_result.json
-
-          SCORE=$(echo "$RESPONSE" | jq -r '.report.score // 0')
-          ISSUES=$(echo "$RESPONSE" | jq -r '.report.issues | length')
-          CRITICAL=$(echo "$RESPONSE" | jq -r '[.report.issues[] | select(.severity == "critical")] | length')
-
+          if [ "$(jq -r '.ok // false' review_result.json)" != "true" ]; then
+            echo "::error::review service failed or returned an error payload"
+            cat review_result.json
+            exit 1
+          fi
+          SCORE=$(jq -r '.report.score // 0' review_result.json)
+          ISSUES=$(jq -r '.report.issues | length' review_result.json)
+          CRITICAL=$(jq -r '[.report.issues[] | select(.severity == "critical")] | length' review_result.json)
+          CRITICAL=${CRITICAL:-0}
           echo "::notice::Score: $SCORE/100 | Issues: $ISSUES | Critical: $CRITICAL"
-
           if [ "$CRITICAL" -gt "0" ]; then
             echo "::error::Found $CRITICAL critical issues. Review failed."
             exit 1
           fi
-
       - name: Export SARIF
-        if: always()
+        if: always() && steps.diff.outputs.lines != '0'
         run: |
-          python3 -c "
-          import json, sys
-          data = json.load(open('review_result.json'))
-          report = data.get('report', {})
-          sev_map = {'critical': 'error', 'major': 'error', 'minor': 'warning', 'info': 'note'}
+          set -euo pipefail
+          if [ ! -f review_result.json ]; then
+            echo "no review result to convert"
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          def safe_line(value):
+              try:
+                  return max(1, int(value))
+              except (TypeError, ValueError):
+                  return 1
+          with open("review_result.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          report = data.get("report") or {}
+          sev_map = {"critical": "error", "major": "error", "minor": "warning", "info": "note"}
           results = []
-          for i in report.get('issues', []):
+          for issue in report.get("issues", []):
               results.append({
-                  'ruleId': str(i.get('rule_id') or 'llm'),
-                  'level': sev_map.get(i.get('severity', 'info'), 'note'),
-                  'message': {'text': str(i.get('title', '')) + ' — ' + str(i.get('description', ''))},
-                  'locations': [{'physicalLocation': {
-                      'artifactLocation': {'uri': str(i.get('file', 'diff'))},
-                      'region': {'startLine': int(i.get('line', 1))},
+                  "ruleId": str(issue.get("rule_id") or "llm"),
+                  "level": sev_map.get(issue.get("severity", "info"), "note"),
+                  "message": {"text": str(issue.get("title", "")) + " -?" + str(issue.get("description", ""))},
+                  "locations": [{"physicalLocation": {
+                      "artifactLocation": {"uri": str(issue.get("file") or "diff")},
+                      "region": {"startLine": safe_line(issue.get("line"))},
                   }}],
               })
-          sarif = {'\$schema': 'https://json.schemastore.org/sarif-2.1.0.json', 'version': '2.1.0', 'runs': [{'tool': {'driver': {'name': 'Code Review Agent', 'version': '1.0'}}, 'results': results}]}
-          json.dump(sarif, open('results.sarif', 'w'), indent=2)
-          "
-
+          sarif = {
+              "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+              "version": "2.1.0",
+              "runs": [{"tool": {"driver": {"name": "Code Review Agent", "version": "1.0"}}, "results": results}],
+          }
+          with open("results.sarif", "w", encoding="utf-8") as fh:
+              json.dump(sarif, fh, indent=2)
+          PY
       - name: Upload SARIF to GitHub Code Scanning
-        if: always()
+        if: always() && steps.diff.outputs.lines != '0'
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: results.sarif

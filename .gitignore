@@ -21,3 +21,6 @@ dist/
 build/
 *.log
 .vercel
+
+# pulsecode retrieval index
+/.pulsecode/

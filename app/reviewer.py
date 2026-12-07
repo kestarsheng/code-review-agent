@@ -63,10 +63,14 @@ def _compute_dimension_scores(
         "maintainability": 85,
         "best_practice": 85,
     }
-    if llm_scores:
+    if isinstance(llm_scores, dict):
         for k in defaults:
             if k in llm_scores:
-                defaults[k] = max(0, min(100, int(llm_scores[k])))
+                try:
+                    value = int(llm_scores[k])
+                except (TypeError, ValueError):
+                    continue
+                defaults[k] = max(0, min(100, value))
 
     for issue in merged_issues:
         cat = issue.get("category", "")
@@ -109,6 +113,13 @@ class ReviewError(Exception):
     pass
 
 
+def _as_str_list(value: Any) -> list[str]:
+    """Coerce an LLM-supplied list into a list of strings."""
+    if not isinstance(value, list):
+        return []
+    return [str(item) for item in value if isinstance(item, (str, int, float))]
+
+
 def _run_all_engines(code: str, language: str = "") -> tuple[list, str]:
     """Run regex rules + AST-level analysis for Python code.
 
@@ -138,8 +149,16 @@ def _extract_json(text: str) -> dict[str, Any]:
         return json.loads(match.group(0))
 
 
-def _call_llm(system_prompt: str, user_prompt: str) -> dict[str, Any]:
-    """Call the configured LLM and return parsed JSON."""
+def _call_llm(
+    system_prompt: str,
+    user_prompt: str,
+    required: tuple[str, ...] = ("issues",),
+) -> dict[str, Any]:
+    """Call the configured LLM and return parsed JSON.
+
+    `required` lists the keys the parsed object must contain; callers with a
+    different output schema (e.g. suggest_fix) must pass their own keys.
+    """
     settings = get_settings()
     if not settings.llm_api_key:
         raise ReviewError("LLM API Key 未配置（环境变量 LLM_API_KEY）")
@@ -161,14 +180,18 @@ def _call_llm(system_prompt: str, user_prompt: str) -> dict[str, Any]:
             max_tokens=4000,
         )
     except Exception as exc:  # noqa: BLE001
+        # Keep provider responses (which may include request IDs / key
+        # fragments) out of the public error message.
         logger.exception("LLM call failed")
-        raise ReviewError(f"LLM 调用失败: {exc}") from exc
+        raise ReviewError("LLM 服务调用失败，请稍后重试") from exc
 
     content = resp.choices[0].message.content or "{}"
     data = _extract_json(content)
 
-    if not isinstance(data, dict) or "issues" not in data:
-        raise ReviewError("模型返回结构不完整，缺少 issues 字段")
+    if not isinstance(data, dict):
+        raise ReviewError("模型返回结构不完整，缺少字段")
+    if any(k not in data for k in required):
+        raise ReviewError("模型返回结构不完整，缺少字段")
     return data
 
 
@@ -198,7 +221,9 @@ def review_code(code: str, language: str = "", context: str = "") -> dict[str, A
     # ── Phase 2: LLM review with rule context ──
     user_prompt = build_user_prompt_with_rules(language, context, code, rule_dicts)
     llm_data = _call_llm(SYSTEM_PROMPT_WITH_RULES, user_prompt)
-    llm_issues = llm_data.get("issues", [])
+    llm_issues = llm_data.get("issues")
+    if not isinstance(llm_issues, list):
+        llm_issues = []
 
     # ── Phase 3: Merge and attribute ──
     merged_issues = merge_findings(rule_findings, llm_issues, code)
@@ -222,8 +247,8 @@ def review_code(code: str, language: str = "", context: str = "") -> dict[str, A
         "grade": grade,
         "dimension_scores": dimension_scores,
         "issues": merged_issues,
-        "strengths": llm_data.get("strengths", []),
-        "improvements": llm_data.get("improvements", []),
+        "strengths": _as_str_list(llm_data.get("strengths")),
+        "improvements": _as_str_list(llm_data.get("improvements")),
         "metrics": compute_metrics(code, language),
         "engine_info": engine_info,
     }
@@ -277,7 +302,9 @@ def review_diff(diff: str, language: str = "", context: str = "") -> dict[str, A
 
     user_prompt = build_diff_prompt(language, context, diff, meta)
     llm_data = _call_llm(DIFF_SYSTEM_PROMPT, user_prompt)
-    llm_issues = llm_data.get("issues", [])
+    llm_issues = llm_data.get("issues")
+    if not isinstance(llm_issues, list):
+        llm_issues = []
     merged_issues = merge_findings(rule_findings, llm_issues, parsed.reconstructed_code)
     engine_info = _engine_stats(merged_issues, len(rule_findings))
 
@@ -297,8 +324,8 @@ def review_diff(diff: str, language: str = "", context: str = "") -> dict[str, A
         "grade": grade,
         "dimension_scores": dimension_scores,
         "issues": merged_issues,
-        "strengths": llm_data.get("strengths", []),
-        "improvements": llm_data.get("improvements", []),
+        "strengths": _as_str_list(llm_data.get("strengths")),
+        "improvements": _as_str_list(llm_data.get("improvements")),
         "metrics": compute_metrics(parsed.reconstructed_code, language),
         "engine_info": engine_info,
         "diff_meta": {
@@ -337,8 +364,8 @@ def _build_report(
         "grade": grade,
         "dimension_scores": dimension_scores,
         "issues": merged_issues,
-        "strengths": llm_data.get("strengths", []),
-        "improvements": llm_data.get("improvements", []),
+        "strengths": _as_str_list(llm_data.get("strengths")),
+        "improvements": _as_str_list(llm_data.get("improvements")),
         "engine_info": engine_info,
     }
     if code:
@@ -401,7 +428,9 @@ def review_files(
     ]
     user_prompt = build_files_prompt(context, files_for_prompt, rule_summary)
     llm_data = _call_llm(FILES_SYSTEM_PROMPT, user_prompt)
-    llm_issues = llm_data.get("issues", [])
+    llm_issues = llm_data.get("issues")
+    if not isinstance(llm_issues, list):
+        llm_issues = []
 
     all_code = "\n\n".join(f["content"] for f in files)
     overall_merged = merge_findings(all_rule_findings, llm_issues, all_code)
@@ -441,7 +470,9 @@ def suggest_fix_for_code(
     ]
 
     user_prompt = build_suggest_fix_prompt(language, context, code, issues)
-    llm_data = _call_llm(SUGGEST_FIX_SYSTEM_PROMPT, user_prompt)
+    llm_data = _call_llm(
+        SUGGEST_FIX_SYSTEM_PROMPT, user_prompt, required=("fixed_code",)
+    )
 
     result = {
         "fixed_code": llm_data.get("fixed_code"),

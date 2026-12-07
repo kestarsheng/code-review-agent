@@ -26,6 +26,13 @@ class Settings(BaseSettings):
     # Safety
     max_code_chars: int = 60_000
     max_response_chars: int = 20_000
+    max_files: int = 20
+
+    # Access control. Empty API key keeps the local/hackathon deployment open;
+    # set API_KEY on public deployments to require X-API-Key (or Bearer) auth.
+    api_key: str = ""
+    # Comma-separated CORS allowlist. Empty means same-origin only (no CORS headers).
+    allowed_origins: str = ""
 
 
 @lru_cache

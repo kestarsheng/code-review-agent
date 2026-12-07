@@ -505,6 +505,61 @@ def run_rules(code: str, language: str = "") -> list[Finding]:
             ))
     return findings
 
+_VALID_SEVERITIES = {"critical", "major", "minor", "info"}
+_VALID_CATEGORIES = {
+    "correctness",
+    "security",
+    "performance",
+    "maintainability",
+    "best_practice",
+    "ai_pattern",
+}
+
+
+def _normalize_llm_issue(issue: dict) -> dict:
+    """Coerce an LLM-provided issue into the shape the API schemas accept.
+
+    Model output is untrusted: an unrecognised severity/category or a
+    non-numeric line would otherwise trip response validation and turn a
+    normal review into a 500.
+    """
+    if not isinstance(issue, dict):
+        issue = {}
+
+    severity = str(issue.get("severity", "info")).strip().lower()
+    if severity not in _VALID_SEVERITIES:
+        severity = "info"
+
+    category = str(issue.get("category", "")).strip().lower()
+    if category not in _VALID_CATEGORIES:
+        category = "best_practice"
+
+    line = issue.get("line")
+    try:
+        line = int(line) if line is not None else None
+    except (TypeError, ValueError):
+        line = None
+
+    try:
+        confidence = float(issue.get("confidence", 0.7))
+    except (TypeError, ValueError):
+        confidence = 0.7
+    confidence = max(0.0, min(1.0, confidence))
+
+    return {
+        "severity": severity,
+        "category": category,
+        "line": line,
+        "title": str(issue.get("title", "")),
+        "description": str(issue.get("description", "")),
+        "suggestion": str(issue.get("suggestion", "")),
+        "fix_code": issue.get("fix_code") if isinstance(issue.get("fix_code"), str) else None,
+        "source": "llm",
+        "rule_id": None,
+        "confidence": confidence,
+    }
+
+
 def merge_findings(
     rule_findings: list[Finding],
     llm_issues: list[dict],
@@ -535,14 +590,15 @@ def merge_findings(
             "description": f.description,
             "suggestion": f.suggestion,
             "fix_code": f.fix_code,
-            "source": "rule",
+            "source": f.source,
             "rule_id": f.rule_id,
             "confidence": f.confidence,
         })
 
     for issue in llm_issues:
-        line = issue.get("line")
-        cat = issue.get("category", "")
+        issue = _normalize_llm_issue(issue)
+        line = issue["line"]
+        cat = issue["category"]
         key = (cat, line or 0)
 
         overlap = any(
@@ -563,18 +619,7 @@ def merge_findings(
                         m["fix_code"] = issue["fix_code"]
                     break
         else:
-            merged.append({
-                "severity": issue.get("severity", "info"),
-                "category": cat,
-                "line": line,
-                "title": issue.get("title", ""),
-                "description": issue.get("description", ""),
-                "suggestion": issue.get("suggestion", ""),
-                "fix_code": issue.get("fix_code"),
-                "source": "llm",
-                "rule_id": None,
-                "confidence": 0.7,
-            })
+            merged.append(issue)
 
     severity_order = {"critical": 0, "major": 1, "minor": 2, "info": 3}
     merged.sort(key=lambda x: (severity_order.get(x["severity"], 9), x.get("line") or 0))

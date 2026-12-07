@@ -703,45 +703,58 @@ function renderDims(dim){
   if(!dim)return'';
   const labels={correctness:t('dim.correctness'),security:t('dim.security'),performance:t('dim.performance'),maintainability:t('dim.maintainability'),best_practice:t('dim.best_practice')};
   return'<div class="dim-grid">'+Object.keys(labels).map(k=>{
-    const v=dim[k]??0;const c=v>=85?'#059669':v>=70?'#0F766E':v>=50?'#D97706':'#DC2626';
+    const raw=Number(dim[k]);const v=Number.isFinite(raw)?Math.max(0,Math.min(100,raw)):0;
+    const c=v>=85?'#059669':v>=70?'#0F766E':v>=50?'#D97706':'#DC2626';
     return`<div class="dim"><div class="dim-top"><span>${labels[k]}</span><span style="color:${c}">${v}</span></div><div class="dim-bar"><i style="width:${v}%;background:${c}"></i></div></div>`;
   }).join('')+'</div>';
 }
 
 function renderEng(info){
   if(!info||!info.engines)return'';
+  const n=k=>Number(info[k])||0;
   return`<div class="eng-grid">
-    <div class="eng rule"><div class="n">${info.rule_count||0}</div><div class="l">${t('eng.rule')}</div></div>
-    <div class="eng llm"><div class="n">${info.llm_count||0}</div><div class="l">${t('eng.llm')}</div></div>
-    <div class="eng conf"><div class="n">${info.confirmed_count||0}</div><div class="l">${t('eng.conf')}</div></div>
-    <div class="eng"><div class="n">${info.total_rules_run||0}</div><div class="l">${t('eng.total')}</div></div>
+    <div class="eng rule"><div class="n">${n('rule_count')}</div><div class="l">${t('eng.rule')}</div></div>
+    <div class="eng llm"><div class="n">${n('llm_count')}</div><div class="l">${t('eng.llm')}</div></div>
+    <div class="eng conf"><div class="n">${n('confirmed_count')}</div><div class="l">${t('eng.conf')}</div></div>
+    <div class="eng"><div class="n">${n('total_rules_run')}</div><div class="l">${t('eng.total')}</div></div>
   </div>`;
 }
+
+const SEVERITIES=['critical','major','minor','info'];
+const SOURCES=['rule','ast','llm','confirmed'];
+function pick(value,allowed,fallback){return allowed.includes(value)?value:fallback}
 
 function renderIssues(report){
   if(!report.issues||!report.issues.length)return`<p style="color:var(--ink-3)">${t('issue.noIssues')}</p>`;
   return report.issues.map((i,idx)=>{
-    const line=i.line?` · ${i.line}`:'';
-    const src=i.source?`<span class="badge b-${i.source}">${i.source}</span>`:'';
+    const sev=pick(i.severity,SEVERITIES,'info');
+    const srcName=pick(i.source,SOURCES,'llm');
+    const line=i.line?` · ${esc(i.line)}`:'';
+    const src=`<span class="badge b-${srcName}">${srcName}</span>`;
     const rid=i.rule_id?`<span class="tag">${esc(i.rule_id)}</span>`:'';
-    const conf=(i.confidence!=null)?`<span class="tag">${(i.confidence*100|0)}%</span>`:'';
+    const conf=(i.confidence!=null)?`<span class="tag">${(Number(i.confidence)*100|0)}%</span>`:'';
     const fix=i.fix_code?`<div class="fix-block"><p style="color:var(--ink-3);font-size:.78rem;margin-bottom:4px">${t('issue.fixCode')}</p><pre class="code"><code>${hl(i.fix_code)}</code></pre><button class="copy-btn" onclick="copyText(this.dataset.c)" data-c="${attrEsc(i.fix_code)}"><svg class='icon'><use href='#i-clipboard'/></svg> ${LANG==='zh'?'复制':'Copy'}</button><button class="copy-btn apply" onclick="applyFix(${idx})"><svg class='icon'><use href='#i-zap'/></svg> ${LANG==='zh'?'应用':'Apply'}</button></div>`:'';
-    return`<div class="issue" onclick="this.classList.toggle('open')"><div class="issue-top"><span class="badge b-${i.severity}">${i.severity}</span>${src}${esc(i.title)}${line}${rid}${conf}</div><div class="issue-body"><p><b>${t('issue.category')}</b>${esc(i.category)}</p><p>${esc(i.description)}</p><p style="color:var(--ink-3)"><b>${t('issue.suggestion')}</b>${esc(i.suggestion)}</p>${fix}</div></div>`;
+    return`<div class="issue" onclick="this.classList.toggle('open')"><div class="issue-top"><span class="badge b-${sev}">${sev}</span>${src}${esc(i.title)}${line}${rid}${conf}</div><div class="issue-body"><p><b>${t('issue.category')}</b>${esc(i.category)}</p><p>${esc(i.description)}</p><p style="color:var(--ink-3)"><b>${t('issue.suggestion')}</b>${esc(i.suggestion)}</p>${fix}</div></div>`;
   }).join('');
 }
 
 function renderReport(r,model){
-  const sc=gradeColor(r.grade);
+  const grade=String(r.grade||'');
+  const score=Number(r.score);
+  const sc=gradeColor(grade);
+  const pct=Number.isFinite(score)?Math.max(0,Math.min(100,score))*3.6:0;
+  window.__lastIssues=r.issues||[];
   return`<div class="report-head">
-    <div class="score-ring" style="background:conic-gradient(${sc} ${r.score*3.6}deg,var(--border) 0)">
-      <span class="val" style="color:${sc}">${r.score}</span><span class="grade">${r.grade}${t('report.grade')}</span>
+    <div class="score-ring" style="background:conic-gradient(${sc} ${pct}deg,var(--border) 0)">
+      <span class="val" style="color:${sc}">${Number.isFinite(score)?score:0}</span><span class="grade">${esc(grade)}${t('report.grade')}</span>
     </div>
     <div class="report-meta"><h4>${esc(r.summary)}</h4><div class="sub">${t('report.model')}${esc(model||'')} · ${(r.issues||[]).length} ${t('report.issuesCount')}</div></div>
   </div>${renderEng(r.engine_info)}<div class="report-section-title">${t('report.dims')}</div>${renderDims(r.dimension_scores)}<div class="report-section-title">${t('report.issues')} (${(r.issues||[]).length})</div>${renderIssues(r)}${(r.strengths&&r.strengths.length)?`<div class="report-section-title">${t('report.strengths')}</div><ul class="plain">${r.strengths.map(s=>'<li>'+esc(s)+'</li>').join('')}</ul>`:''}${(r.improvements&&r.improvements.length)?`<div class="report-section-title">${t('report.improvements')}</div><ul class="plain">${r.improvements.map(s=>'<li>'+esc(s)+'</li>').join('')}</ul>`:''}`;
 }
 
+function apiHeaders(extra){const h=Object.assign({'Content-Type':'application/json'},extra||{});try{const k=localStorage.getItem('cr-api-key');if(k)h['X-API-Key']=k}catch(e){}return h}
 function copyText(t2){navigator.clipboard.writeText(t2||'').then(()=>toast(t('toast.copied'))).catch(()=>toast(t('toast.copyFail')))}
-function applyFix(i){codeEl.value=(i.fix_code||'');statusEl.textContent=t('demo.applied');toast(t('toast.applied'))}
+function applyFix(i){const it=(window.__lastIssues||[])[i];if(!it||!it.fix_code)return;codeEl.value=it.fix_code;statusEl.textContent=t('demo.applied');toast(t('toast.applied'))}
 
 function parseFilesArea(text){
   const blocks=(text||'').split(/^#\s*==(.+?)==\s*$/m);
@@ -767,7 +780,7 @@ async function run(){
     else if(mode==='diff'){endpoint='/v1/review_diff';body.diff=content}
     else if(mode==='fix'){endpoint='/v1/suggest_fix';body.code=content}
     else{endpoint='/v1/review';body.code=content}
-    const resp=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const resp=await fetch(endpoint,{method:'POST',headers:apiHeaders(),body:JSON.stringify(body)});
     const data=await resp.json();
     if(!resp.ok){reportEl.innerHTML=`<div class="report-empty" style="color:var(--red)"><svg class='icon'><use href='#i-x'/></svg> ${esc(data.error||resp.statusText)}</div>`;statusEl.textContent='';return}
     if(mode==='fix'){
@@ -810,8 +823,9 @@ function wbTab(tab){
 function renderMetrics(m){
   const L=m.lines||{},F=m.functions||{},C=m.complexity||{};
   const bar=(label,val,max,unit='')=>{
-    const pct=Math.min(100,(val/(max||1))*100);
-    return `<div class="metric-row"><span class="metric-label">${label}</span><span class="metric-val">${val}${unit}</span><div class="metric-bar"><div class="metric-fill" style="width:${pct}%"></div></div></div>`;
+    const v=Number(val)||0;
+    const pct=Math.max(0,Math.min(100,(v/(Number(max)||1))*100));
+    return `<div class="metric-row"><span class="metric-label">${esc(label)}</span><span class="metric-val">${v}${esc(unit)}</span><div class="metric-bar"><div class="metric-fill" style="width:${pct}%"></div></div></div>`;
   };
   return `<div class="metrics-grid">
     <div class="metric-group"><h4>Lines</h4>
@@ -843,7 +857,7 @@ function renderRules(data){
   const byLang={};
   rules.forEach(r=>{byLang[r.language]=byLang[r.language]||[];byLang[r.language].push(r)});
   return `<div style="margin-bottom:8px;font-size:.85rem;color:var(--ink-2)">${data.total} rules across ${Object.keys(byLang).length} languages</div>
-    <div class="rules-grid">${Object.entries(byLang).map(([lang,rs])=>`<div class="rule-lang"><h4>${esc(lang)}</h4>${rs.map(r=>`<div class="rule-item"><span class="rule-id">${esc(r.id)}</span><span class="rule-sev sev-${r.severity}">${esc(r.severity)}</span><span class="rule-title">${esc(r.title)}</span></div>`).join('')}</div>`).join('')}</div>`;
+    <div class="rules-grid">${Object.entries(byLang).map(([lang,rs])=>`<div class="rule-lang"><h4>${esc(lang)}</h4>${rs.map(r=>`<div class="rule-item"><span class="rule-id">${esc(r.id)}</span><span class="rule-sev sev-${pick(r.severity,SEVERITIES,'info')}">${esc(r.severity)}</span><span class="rule-title">${esc(r.title)}</span></div>`).join('')}</div>`).join('')}</div>`;
 }
 
 async function wbRun(){
@@ -855,7 +869,7 @@ async function wbRun(){
     else if(wbMode==='sarif'){endpoint='/v1/sarif';body={code:wbCodeEl.value,language:document.getElementById('wb-lang').value,context:document.getElementById('wb-uri').value}}
     else if(wbMode==='rules'){endpoint='/v1/rules';body=null}
     else if(wbMode==='pr'){endpoint='/v1/review_pr';body={url:document.getElementById('wb-pr-url').value}}
-    const opts=body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{};
+    const opts=body?{method:'POST',headers:apiHeaders(),body:JSON.stringify(body)}:{headers:apiHeaders()};
     const resp=await fetch(endpoint,opts);
     const data=await resp.json();
     if(!resp.ok){wbResult.innerHTML=`<div class="report-empty" style="color:var(--red)"><svg class='icon'><use href='#i-x'/></svg> ${esc(data.error||resp.statusText)}</div>`;wbStatus.textContent='';return}

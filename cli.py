@@ -59,12 +59,13 @@ def get_diff(staged: bool, commit: str | None) -> str:
     return run_git("diff")
 
 
-def call_api(base_url: str, endpoint: str, payload: dict) -> dict:
+def call_api(base_url: str, endpoint: str, payload: dict, api_key: str = "") -> dict:
     url = base_url + endpoint
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}
-    )
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["X-API-Key"] = api_key
+    req = urllib.request.Request(url, data=data, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
             return json.loads(resp.read().decode("utf-8"))
@@ -78,7 +79,7 @@ def call_api(base_url: str, endpoint: str, payload: dict) -> dict:
 
 
 SEVERITY_ICON = {"critical": "🔴", "major": "🟠", "minor": "🟡", "info": "🔵"}
-SOURCE_ICON = {"rule": "⚡", "llm": "🧠", "confirmed": "✅"}
+SOURCE_ICON = {"rule": "⚡", "ast": "🌳", "llm": "🧠", "confirmed": "✅"}
 
 
 def print_report(data: dict, is_diff: bool):
@@ -186,6 +187,8 @@ def main():
     parser.add_argument("--commit", metavar="REF", help="Review changes in specified commit (e.g. HEAD~1)")
     parser.add_argument("--remote", action="store_true", help="Use remote Vercel deployment")
     parser.add_argument("--url", metavar="URL", help="Custom API URL")
+    parser.add_argument("--api-key", default=os.environ.get("API_KEY", ""),
+                        help="API key for protected deployments (default: $API_KEY)")
     parser.add_argument("--format", choices=["table", "json"], default="table", help="Output format")
     parser.add_argument("--sarif", metavar="FILE", help="Export SARIF format to file")
     parser.add_argument("file", nargs="?", help="Review a single file")
@@ -201,7 +204,9 @@ def main():
         lang = detect_lang(args.file)
         if args.format == "table":
             print(f"Reviewing file: {args.file} ({lang or 'unknown'})")
-        data = call_api(base, "/v1/review", {"code": code, "language": lang})
+        data = call_api(
+            base, "/v1/review", {"code": code, "language": lang}, args.api_key
+        )
         is_diff = False
     else:
         diff = get_diff(args.staged, args.commit)
@@ -211,7 +216,7 @@ def main():
         if args.format == "table":
             line_count = diff.count("\n")
             print(f"Reviewing diff: {line_count} lines changed")
-        data = call_api(base, "/v1/review_diff", {"diff": diff})
+        data = call_api(base, "/v1/review_diff", {"diff": diff}, args.api_key)
         is_diff = True
 
     if args.sarif:

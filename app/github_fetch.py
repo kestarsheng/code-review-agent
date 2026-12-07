@@ -16,20 +16,51 @@ from __future__ import annotations
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _PR_RE = re.compile(
-    r"^https?://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:\.diff)?/?$"
+    r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)(?:\.diff)?/?$"
 )
 _COMMIT_RE = re.compile(
-    r"^https?://github\.com/([^/]+)/([^/]+)/commit/([0-9a-f]+)(?:\.diff)?/?$"
+    r"^https://github\.com/([^/]+)/([^/]+)/commit/([0-9a-f]+)(?:\.diff)?/?$"
 )
 _PATCH_DIFF_RE = re.compile(
-    r"^https?://patch-diff\.githubusercontent\.com/raw/([^/]+)/([^/]+)/pull/(\d+)\.diff$"
+    r"^https://patch-diff\.githubusercontent\.com/raw/([^/]+)/([^/]+)/pull/(\d+)\.diff$"
 )
 
 _FETCH_TIMEOUT = 12
 _MAX_DIFF_BYTES = 200_000
+_ALLOWED_HOSTS = {
+    "github.com",
+    "patch-diff.githubusercontent.com",
+    "codeload.github.com",
+}
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow redirects only within GitHub hosts and never forward credentials.
+
+    urllib copies every request header (including Authorization) onto the
+    redirected request, which would leak GITHUB_TOKEN if GitHub ever pointed a
+    diff URL at another host. Reject off-allowlist redirects and strip the
+    credential whenever the host changes.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        if parsed.scheme != "https" or parsed.hostname not in _ALLOWED_HOSTS:
+            raise FetchError("拒绝跟随跳转到非 GitHub 主机的重定向")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_host = urllib.parse.urlsplit(req.full_url).hostname
+            if parsed.hostname != old_host:
+                new_req.headers.pop("Authorization", None)
+                new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
 
 
 class FetchError(Exception):
@@ -39,6 +70,10 @@ class FetchError(Exception):
 def normalize_to_diff_url(url: str) -> tuple[str, str]:
     """Convert a GitHub URL to its .diff URL and return (diff_url, description)."""
     url = url.strip()
+    # Only GitHub over TLS is accepted; rewrite bare http links instead of
+    # silently sending a token over plaintext.
+    if url.startswith("http://"):
+        url = "https://" + url[len("http://"):]
 
     m = _PATCH_DIFF_RE.match(url)
     if m:
@@ -78,8 +113,10 @@ def fetch_diff(url: str, token: str | None = None) -> tuple[str, str]:
         req.add_header("Authorization", f"token {token}")
 
     try:
-        with urllib.request.urlopen(req, timeout=_FETCH_TIMEOUT) as resp:
+        with _OPENER.open(req, timeout=_FETCH_TIMEOUT) as resp:
             raw = resp.read(_MAX_DIFF_BYTES + 1)
+    except FetchError:
+        raise
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise FetchError(f"未找到资源（404）：{diff_url}") from exc
